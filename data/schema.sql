@@ -80,3 +80,7 @@ CREATE ROLE helpdesk_app LOGIN PASSWORD 'app_pw_change_me';
 GRANT SELECT ON policy_chunks, policy_docs TO helpdesk_app;
 GRANT SELECT, INSERT ON audit_log TO helpdesk_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO helpdesk_app;
+
+CREATE ROLE helpdesk_ingest LOGIN PASSWORD 'ingest_pw_change_me';
+GRANT SELECT, INSERT, UPDATE, DELETE ON policy_docs, policy_chunks TO helpdesk_ingest;
+GRANT USAGE ON SEQUENCE policy_chunks_chunk_id_seq TO helpdesk_ingest;

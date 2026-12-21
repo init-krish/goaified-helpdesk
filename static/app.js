@@ -77,6 +77,18 @@ function escapeHtml(str) {
     .replace(/>/g, "&gt;");
 }
 
+async function syncSessionCookie(empId) {
+  try {
+    await fetch("/api/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ employee_id: empId }),
+    });
+  } catch (err) {
+    console.warn("Session cookie sync failed:", err);
+  }
+}
+
 function updateIdentityCard() {
   const emp = EMPLOYEES[empSelect.value] || EMPLOYEES.E103;
   idName.textContent = emp.name;
@@ -89,6 +101,7 @@ function updateIdentityCard() {
     scopePill.textContent = "Self Only";
     scopePill.className = "scope-pill scope-self";
   }
+  syncSessionCookie(empSelect.value);
 }
 
 function setBusy(busy, msg) {
@@ -365,7 +378,7 @@ async function sendTyped(overrideText) {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ employee_id: empId, text }),
+      body: JSON.stringify({ text }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
@@ -392,7 +405,6 @@ async function sendVoiceBlob(blob) {
   try {
     const form = new FormData();
     form.append("file", blob, "recording.webm");
-    form.append("employee_id", empId);
     const res = await fetch("/api/voice", { method: "POST", body: form });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);

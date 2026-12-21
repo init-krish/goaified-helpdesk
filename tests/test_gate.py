@@ -194,3 +194,29 @@ def test_groq_key_pool_failover_on_429():
     assert pool.execute(fake_call) == "ok"
     assert seen == ["k_limited", "k_good"]
 
+
+def test_hmac_session_cookie_sign_verify_and_forgery_rejected():
+    from app.main import sign_session_employee, verify_session_cookie
+
+    signed_e101 = sign_session_employee("E101")
+    assert verify_session_cookie(signed_e101) == "E101"
+    # Forged signature or missing cookie must fall back to default E103
+    assert verify_session_cookie("E101.deadbeef0000") == "E103"
+    assert verify_session_cookie(None) == "E103"
+
+
+def test_orpheus_tts_chunking_respects_200_char_cap():
+    from app.voice.tts import _chunk_for_orpheus
+
+    long_policy = (
+        "The policy permits installing only pre-approved software [it-acceptable-use#4.1]. "
+        "Standard developer tools such as VS Code, Docker Desktop, Python, Node.js, Git, and PostgreSQL clients "
+        "are allowed from official vendor sources. Before adding any open-source dependency, engineers must verify "
+        "that the license is permissive and free of known critical vulnerabilities [it-acceptable-use#4.4]."
+    )
+    chunks = _chunk_for_orpheus(long_policy)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 190 for c in chunks)
+    assert all("[" not in c for c in chunks)
+
+

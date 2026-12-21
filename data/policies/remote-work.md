@@ -4,7 +4,7 @@ Version: 1.4 | Effective Date: 2026-01-01
 
 ## 1. Eligibility
 
-GoAified operates an in-office first model in Bangalore and Delhi. Confirmed employees who have completed 90 days of tenure may request up to 2 remote work days per month with prior manager approval. Temporary extended remote work for medical or family emergencies requires People Ops sign-off.
+GoAified operates an in-office first model in Bangalore and Delhi. Confirmed employees who have completed 90 days of tenure may request up to 2 work from home (WFH) / remote work days per month with prior manager approval. Working from home twice a week is not permitted under standard policy; temporary extended remote work for medical or family emergencies requires People Ops sign-off.
 
 ## 2. Core Working Hours
 

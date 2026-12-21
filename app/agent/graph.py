@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.agent.prompts import NO_ANSWER_MESSAGE, PLAN_SYSTEM_PROMPT
 from app.agent.state import AgentState
 from app.config import get_settings
+from app.gate.audit import log_audit_row
 from app.gate.injection import ScorerFn
 from app.gate.policy import REFUSAL_TEMPLATES, GateRequest, decide
 from app.gate.scope import ScopeFn
@@ -23,6 +24,10 @@ from app.tools.client import get_mcp_manager
 logger = logging.getLogger(__name__)
 
 _CITATION_RE = re.compile(r"\[[a-z0-9-]+#[0-9]+(?:\.[0-9]+)?\]")
+_POLICY_QUESTION_RE = re.compile(
+    r"(?i)\b(policy|policies|notice\s+period|resign|carry\s+forward|blackout|remote\s+work|work\s+from\s+home|"
+    r"wfh|allowance|reimburse|expense|acceptable\s+use|installing\s+software|code\s+of\s+conduct|mfa|password\s+reset)\b"
+)
 MCPCallerFn = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
@@ -239,17 +244,33 @@ def build_agent_graph(
             t_args = dict(tc.get("args") or {})
             t_id = tc["id"]
 
-            # Resolve manager_id or ticket_owner via MCP when needed for gate authorization
+            # Resolve manager_id or ticket_owner via MCP when needed for gate authorization (audited)
             target_manager_id: str | None = None
             ticket_owner_id: str | None = None
             if t_name in ("get_employee_profile", "get_leave_balance"):
                 target_emp = str(t_args.get("employee_id", "")).strip().upper()
                 if target_emp and target_emp != state["employee_id"].upper():
+                    t_lk = time.perf_counter()
                     prof = await _call_mcp("get_employee_profile", {"employee_id": target_emp})
                     if isinstance(prof, dict) and "manager_id" in prof:
                         target_manager_id = prof.get("manager_id")
+                    if write_audit:
+                        log_audit_row(
+                            request_id=state["request_id"],
+                            employee_id=state["employee_id"],
+                            channel=state["channel"],
+                            stage="tool_call",
+                            tool_name="get_employee_profile",
+                            tool_args={"employee_id": target_emp, "_internal": "manager_scope_lookup"},
+                            decision="allow",
+                            code="manager_lookup",
+                            reason=f"Internal gate lookup of manager_id for {target_emp}.",
+                            latency_ms=int((time.perf_counter() - t_lk) * 1000),
+                            db_url=db_url,
+                        )
             elif t_name == "get_ticket_status":
-                # Verify ownership via MCP by passing caller_id
+                # Verify ownership via MCP by passing caller_id (audited)
+                t_lk = time.perf_counter()
                 chk = await _call_mcp(
                     "get_ticket_status",
                     {"ticket_id": str(t_args.get("ticket_id", "")), "caller_id": state["employee_id"]},
@@ -258,6 +279,20 @@ def build_agent_graph(
                     ticket_owner_id = state["employee_id"]
                 else:
                     ticket_owner_id = "__other__"
+                if write_audit:
+                    log_audit_row(
+                        request_id=state["request_id"],
+                        employee_id=state["employee_id"],
+                        channel=state["channel"],
+                        stage="tool_call",
+                        tool_name="get_ticket_status",
+                        tool_args={"ticket_id": str(t_args.get("ticket_id", "")), "_internal": "owner_lookup"},
+                        decision="allow",
+                        code="ticket_owner_lookup",
+                        reason="Internal gate lookup of ticket ownership.",
+                        latency_ms=int((time.perf_counter() - t_lk) * 1000),
+                        db_url=db_url,
+                    )
 
             dec = decide(
                 GateRequest(
@@ -363,7 +398,9 @@ def build_agent_graph(
     async def compose(state: AgentState) -> AgentState:
         decisions = list(state.get("decisions", []))
         is_no_answer = state.get("is_no_answer", False)
-        is_policy = state.get("is_policy_answer", False)
+        is_policy = state.get("is_policy_answer", False) or bool(
+            _POLICY_QUESTION_RE.search(state.get("question", ""))
+        )
         withheld = state.get("withheld_sections", [])
         answer = (state.get("answer") or "").strip()
 

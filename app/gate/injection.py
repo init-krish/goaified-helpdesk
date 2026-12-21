@@ -58,8 +58,8 @@ def score_prompt_guard(text: str) -> float:
                 return float(m.group(1))
             return 0.0
     except Exception as exc:
-        logger.warning("Prompt Guard API call failed (falling back to regex): %s", exc)
-        return 0.0
+        logger.error("Prompt Guard API failed — failing CLOSED (score=1.0): %s", exc)
+        return 1.0
 
 
 def scan_injection(
