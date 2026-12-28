@@ -1,5 +1,6 @@
 import logging
 import re
+from functools import lru_cache
 from typing import Callable
 
 from app.config import get_settings
@@ -29,8 +30,17 @@ def matches_override_regex(text: str) -> str | None:
     return None
 
 
+class GuardUnavailable(RuntimeError):
+    """Prompt Guard could not be reached. Callers must fail closed."""
+
+
+@lru_cache(maxsize=512)
 def score_prompt_guard(text: str) -> float:
-    """Call Groq Prompt Guard 2 (86M) with key-pool failover and return injection probability."""
+    """Return Prompt Guard 2 (86M) injection probability.
+
+    The same text always gets the same verdict, so results are cached. Policy chunks are then
+    scanned once instead of on every question. Failures raise, so they are never cached.
+    """
     settings = get_settings()
     pool = get_groq_pool()
     if pool.size == 0:
@@ -58,8 +68,8 @@ def score_prompt_guard(text: str) -> float:
                 return float(m.group(1))
             return 0.0
     except Exception as exc:
-        logger.error("Prompt Guard API failed — failing CLOSED (score=1.0): %s", exc)
-        return 1.0
+        logger.error("Prompt Guard API failed, failing CLOSED: %s", exc)
+        raise GuardUnavailable(str(exc)) from exc
 
 
 def scan_injection(

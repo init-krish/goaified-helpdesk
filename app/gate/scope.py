@@ -52,7 +52,9 @@ def classify_scope_llm(text: str) -> IntentLabel:
                     {"role": "user", "content": text[:1000]},
                 ],
                 temperature=0.0,
-                max_tokens=8,
+                # A reasoning model needs room to think: too small a cap returns an empty label
+                max_tokens=256,
+                reasoning_effort="low",
             )
         )
         label = (resp.choices[0].message.content or "").strip().lower()

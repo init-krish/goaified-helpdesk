@@ -22,5 +22,6 @@ class AgentState(TypedDict, total=False):
     block_code: str
     is_policy_answer: bool
     is_no_answer: bool
+    used_record_tool: bool
     budget_exhausted: bool
     last_model_prompt: str

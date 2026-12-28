@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 import threading
@@ -11,6 +12,14 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
+
+
+MAX_RETRY_WAIT_SECONDS = 6.0
+
+
+def is_rate_limit(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return isinstance(exc, RateLimitError) or "429" in msg or "rate_limit" in msg
 
 
 def parse_reset_seconds(val: str | None) -> float:
@@ -74,18 +83,35 @@ class GroqKeyPool:
         return ready + cooling
 
     def mark_rate_limited(self, key: str, retry_after: str | None = None) -> None:
-        wait = max(5.0, parse_reset_seconds(retry_after))
+        wait = max(1.0, parse_reset_seconds(retry_after))
         with self._lock:
             self._cooldown_until[key] = time.monotonic() + wait
         logger.warning("Groq key cooled down for %.1fs after 429 rate limit.", wait)
 
     def execute(self, fn: Callable[[Groq], T]) -> T:
+        """Try every key once; if all are rate limited, wait briefly and try them once more."""
+        try:
+            return self._execute_once(fn)
+        except Exception as exc:
+            if not is_rate_limit(exc):
+                raise
+            time.sleep(self.retry_wait())
+            return self._execute_once(fn)
+
+    def retry_wait(self) -> float:
+        """Seconds until the first key is usable again, capped so one turn cannot hang."""
+        now = time.monotonic()
+        waits = [max(0.0, self._cooldown_until.get(k, 0.0) - now) for k in self._keys]
+        return min(min(waits, default=0.0), MAX_RETRY_WAIT_SECONDS)
+
+    def _execute_once(self, fn: Callable[[Groq], T]) -> T:
         candidates = self.candidate_keys()
         if not candidates:
             raise RuntimeError("No GROQ_API_KEY configured.")
         last_exc: Exception | None = None
         for idx, key in enumerate(candidates):
-            client = Groq(api_key=key)
+            # max_retries=0: the pool does the failover, the SDK's own backoff only adds delay
+            client = Groq(api_key=key, max_retries=0, timeout=20.0)
             try:
                 return fn(client)
             except RateLimitError as exc:
@@ -122,6 +148,15 @@ class FailoverChatGroq:
         return clone
 
     async def ainvoke(self, messages: list[Any]) -> Any:
+        try:
+            return await self._ainvoke_once(messages)
+        except Exception as exc:
+            if not is_rate_limit(exc):
+                raise
+            await asyncio.sleep(self._pool.retry_wait())
+            return await self._ainvoke_once(messages)
+
+    async def _ainvoke_once(self, messages: list[Any]) -> Any:
         candidates = self._pool.candidate_keys()
         if not candidates:
             raise RuntimeError("No GROQ_API_KEY configured.")
@@ -139,9 +174,9 @@ class FailoverChatGroq:
                 return await runnable.ainvoke(messages)
             except Exception as exc:
                 last_exc = exc
-                msg = str(exc).lower()
-                if isinstance(exc, RateLimitError) or "429" in msg or "rate_limit" in msg:
-                    self._pool.mark_rate_limited(key)
+                if is_rate_limit(exc):
+                    resp = getattr(exc, "response", None)
+                    self._pool.mark_rate_limited(key, resp.headers.get("retry-after") if resp is not None else None)
                     logger.warning("ChatGroq 429 on key #%d/%d; failing over.", idx + 1, len(candidates))
                     continue
                 raise

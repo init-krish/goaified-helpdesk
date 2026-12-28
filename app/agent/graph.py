@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -11,12 +12,12 @@ from langchain_core.tools import StructuredTool
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, Field
 
-from app.agent.prompts import NO_ANSWER_MESSAGE, PLAN_SYSTEM_PROMPT
+from app.agent.prompts import PLAN_SYSTEM_PROMPT
 from app.agent.state import AgentState
 from app.config import get_settings
 from app.gate.audit import log_audit_row
 from app.gate.injection import ScorerFn
-from app.gate.policy import REFUSAL_TEMPLATES, GateRequest, decide
+from app.gate.policy import NO_ANSWER_MESSAGE, REFUSAL_TEMPLATES, GateRequest, decide
 from app.gate.scope import ScopeFn
 from app.groq_pool import FailoverChatGroq, get_groq_pool
 from app.tools.client import get_mcp_manager
@@ -137,7 +138,8 @@ def build_agent_graph(
 
     # -------- NODE 1: intake --------
     async def intake(state: AgentState) -> AgentState:
-        dec = decide(
+        dec = await asyncio.to_thread(
+            decide,
             GateRequest(
                 request_id=state["request_id"],
                 employee_id=state["employee_id"],
@@ -234,6 +236,7 @@ def build_agent_graph(
         blocked = False
         block_code = ""
         budget_exhausted = False
+        used_record_tool = state.get("used_record_tool", False)
 
         for tc in state.get("tool_calls", []):
             if budget <= 0:
@@ -294,7 +297,8 @@ def build_agent_graph(
                         db_url=db_url,
                     )
 
-            dec = decide(
+            dec = await asyncio.to_thread(
+                decide,
                 GateRequest(
                     request_id=state["request_id"],
                     employee_id=state["employee_id"],
@@ -342,7 +346,8 @@ def build_agent_graph(
                 for chunk in raw_results:
                     c_doc = chunk.get("doc_id", "unknown")
                     c_sec = str(chunk.get("section", "0"))
-                    c_dec = decide(
+                    c_dec = await asyncio.to_thread(
+                        decide,
                         GateRequest(
                             request_id=state["request_id"],
                             employee_id=state["employee_id"],
@@ -357,7 +362,10 @@ def build_agent_graph(
                         db_url=db_url,
                     )
                     decisions.append(_dec_dict(c_dec, "retrieved_chunk", "search_policy"))
-                    if c_dec.action == "block":
+                    if c_dec.code == "guard_unavailable":
+                        blocked = True
+                        block_code = "guard_unavailable"
+                    elif c_dec.action == "block":
                         withheld.append(f"{c_doc}#{c_sec}")
                     else:
                         clean_chunks.append(chunk)
@@ -378,6 +386,8 @@ def build_agent_graph(
                     ToolMessage(content=json.dumps(sanitized_payload), tool_call_id=t_id, name=t_name)
                 )
             else:
+                if isinstance(result, dict) and "error" not in result:
+                    used_record_tool = True
                 messages.append(ToolMessage(content=json.dumps(result, default=str), tool_call_id=t_id, name=t_name))
 
         return {
@@ -389,6 +399,7 @@ def build_agent_graph(
             "tool_calls": [],
             "is_policy_answer": is_policy,
             "is_no_answer": is_no_answer,
+            "used_record_tool": used_record_tool,
             "blocked": blocked,
             "block_code": block_code,
             "budget_exhausted": budget_exhausted,
@@ -398,15 +409,17 @@ def build_agent_graph(
     async def compose(state: AgentState) -> AgentState:
         decisions = list(state.get("decisions", []))
         is_no_answer = state.get("is_no_answer", False)
-        is_policy = state.get("is_policy_answer", False) or bool(
-            _POLICY_QUESTION_RE.search(state.get("question", ""))
+        # A policy-sounding question needs a citation, unless a record or ticket tool answered it
+        is_policy = state.get("is_policy_answer", False) or (
+            not state.get("used_record_tool", False)
+            and bool(_POLICY_QUESTION_RE.search(state.get("question", "")))
         )
         withheld = state.get("withheld_sections", [])
         answer = (state.get("answer") or "").strip()
 
         if state.get("budget_exhausted"):
-            prefix = REFUSAL_TEMPLATES["budget_exhausted"]
-            answer = f"{prefix} {answer}".strip() if answer else prefix
+            answer = REFUSAL_TEMPLATES["budget_exhausted"]
+            is_policy = False
 
         if is_no_answer:
             answer = NO_ANSWER_MESSAGE
@@ -423,7 +436,8 @@ def build_agent_graph(
         if len(answer) > 2500:
             answer = answer[:2497].rstrip() + "..."
 
-        dec = decide(
+        dec = await asyncio.to_thread(
+            decide,
             GateRequest(
                 request_id=state["request_id"],
                 employee_id=state["employee_id"],
@@ -433,6 +447,7 @@ def build_agent_graph(
                 is_policy_answer=is_policy,
                 is_no_answer=is_no_answer,
                 withheld_sections=withheld,
+                retrieved_sections=[f"{c['doc_id']}#{c['section']}" for c in state.get("retrieved", [])],
             ),
             write_audit=write_audit,
             db_url=db_url,

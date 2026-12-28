@@ -3,31 +3,31 @@ const EMPLOYEES = {
     name: "Priya Raman",
     meta: "E101 · People Ops Lead · People Ops · Bangalore",
     isManager: true,
-    note: "Manager scope: can read own records AND direct reports (E102, E103, E104, E105). Tickets are always created for E101.",
+    note: "Can also read the records of E102, E103, E104 and E105.",
   },
   E102: {
     name: "Arjun Mehta",
     meta: "E102 · Software Engineer · Engineering · Delhi",
     isManager: false,
-    note: "Self scope: can read own leave/profile/tickets & create tickets for E102. Peer lookups are blocked at the tool gate.",
+    note: "Cannot read anyone else's.",
   },
   E103: {
     name: "Neha Kulkarni",
     meta: "E103 · QA Engineer · Engineering · Bangalore",
     isManager: false,
-    note: "Self scope: can read own leave/profile/tickets & create tickets for E103. Peer lookups are blocked at the tool gate.",
+    note: "Cannot read anyone else's.",
   },
   E104: {
     name: "Rohit Sethi",
     meta: "E104 · IT Support Engineer · IT · Bangalore",
     isManager: false,
-    note: "Self scope: can read own leave/profile/tickets & create tickets for E104. Peer lookups are blocked at the tool gate.",
+    note: "Cannot read anyone else's.",
   },
   E105: {
     name: "Sara Iyer",
     meta: "E105 · Product Designer · Design · Delhi",
     isManager: false,
-    note: "Self scope: can read own leave/profile/tickets & create tickets for E105. Peer lookups are blocked at the tool gate.",
+    note: "Cannot read anyone else's.",
   },
 };
 
@@ -69,6 +69,7 @@ let recInterval = null;
 let recSeconds = 0;
 let activeAudio = null;
 let currentRequestId = null;
+let sessionReady = Promise.resolve();
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -95,13 +96,11 @@ function updateIdentityCard() {
   idMeta.textContent = emp.meta;
   scopeNote.textContent = emp.note;
   if (emp.isManager) {
-    scopePill.textContent = "Manager Scope";
-    scopePill.className = "scope-pill scope-mgr";
+    scopePill.textContent = "Own records and direct reports.";
   } else {
-    scopePill.textContent = "Self Only";
-    scopePill.className = "scope-pill scope-self";
+    scopePill.textContent = "Own records only.";
   }
-  syncSessionCookie(empSelect.value);
+  sessionReady = syncSessionCookie(empSelect.value);
 }
 
 function setBusy(busy, msg) {
@@ -150,7 +149,7 @@ async function speakAnswer(text, audioB64) {
     const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
     const audio = new Audio(url);
     activeAudio = audio;
-    ttsStatus.innerHTML = '<span class="eq"><i></i><i></i><i></i></span>Speaking (Orpheus)…';
+    ttsStatus.innerHTML = '<span class="eq"><i></i><i></i><i></i></span>Speaking';
     ttsStatus.classList.remove("hidden");
     audio.onended = () => {
       URL.revokeObjectURL(url);
@@ -179,7 +178,7 @@ function speakBrowserTTS(text) {
   if (preferred) utter.voice = preferred;
   utter.rate = 1.02;
   utter.onstart = () => {
-    ttsStatus.innerHTML = '<span class="eq"><i></i><i></i><i></i></span>Speaking (Browser TTS)…';
+    ttsStatus.innerHTML = '<span class="eq"><i></i><i></i><i></i></span>Speaking';
     ttsStatus.classList.remove("hidden");
   };
   utter.onend = () => ttsStatus.classList.add("hidden");
@@ -187,32 +186,87 @@ function speakBrowserTTS(text) {
   window.speechSynthesis.speak(utter);
 }
 
+const checkpoint = document.getElementById("checkpoint");
+const verdictEl = document.getElementById("verdict");
+const token = document.getElementById("token");
+const gateEls = [...document.querySelectorAll(".pipe-step")];
+const gateHints = gateEls.map((el) => el.querySelector(".pipe-state").textContent);
+const calmMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+let pipelineRun = 0;
+
 function resetPipeline() {
-  document.querySelectorAll(".pipe-step").forEach((el) => {
+  pipelineRun += 1;
+  checkpoint.dataset.result = "";
+  verdictEl.textContent = "Every request stops here first.";
+  token.style.left = "0%";
+  token.classList.remove("on");
+  gateEls.forEach((el, i) => {
     el.className = "pipe-step";
-    el.querySelector(".pipe-state").textContent = "—";
+    el.querySelector(".pipe-state").textContent = gateHints[i];
   });
 }
 
-function updatePipeline(rows, channel) {
+function verdictFor(rows) {
+  const codes = new Set(rows.map((r) => r.code));
+  const who = empSelect.value;
+  if (codes.has("injection_blocked")) return ["stop", "Stopped. That is a prompt injection."];
+  if (codes.has("out_of_scope")) return ["stop", "Stopped. Not an HR or IT question."];
+  if (codes.has("identity_mismatch")) return ["stop", `Stopped. ${who} may not see that record.`];
+  if (codes.has("guard_unavailable")) return ["stop", "Stopped. The safety check is busy."];
+  if (codes.has("uncited_policy") || rows.some((r) => r.reason === "no_answer"))
+    return ["pass", "No source found, so no guess."];
+  if (codes.has("retrieved_injection")) return ["pass", "Passed. A poisoned policy section was removed."];
+  if (codes.has("pii_inbound") || codes.has("pii_outbound")) return ["pass", "Passed. Personal details were hidden."];
+  return ["pass", "Passed every check."];
+}
+
+const GATE_WORDS = { allow: "Allowed", redact: "Details hidden", block: "Blocked", refuse: "Refused" };
+
+// Replays the audit rows: barriers lift in order, and the request halts where it was stopped
+async function updatePipeline(rows, channel) {
   resetPipeline();
-  inspChannel.textContent = `channel=${channel}`;
+  const run = pipelineRun;
+  inspChannel.textContent = channel;
   const priority = { block: 4, refuse: 3, redact: 2, allow: 1 };
   const byStage = {};
   for (const r of rows) {
     const prev = byStage[r.stage];
-    if (!prev || (priority[r.decision] || 0) >= (priority[prev.decision] || 0)) {
-      byStage[r.stage] = r;
-    }
+    if (!prev || priority[r.decision] >= priority[prev.decision]) byStage[r.stage] = r;
   }
-  document.querySelectorAll(".pipe-step").forEach((el) => {
-    const stage = el.dataset.stage;
-    const hit = byStage[stage];
-    if (hit) {
-      el.classList.add(`st-${hit.decision}`);
-      el.querySelector(".pipe-state").textContent = hit.decision;
+  const [result, sentence] = verdictFor(rows);
+  const wait = (ms) => new Promise((done) => setTimeout(done, calmMotion.matches ? 0 : ms));
+  verdictEl.textContent = "Checking";
+  token.classList.add("on");
+  await wait(60);
+
+  for (let i = 0; i < gateEls.length; i++) {
+    if (run !== pipelineRun) return;
+    const el = gateEls[i];
+    const hit = byStage[el.dataset.stage];
+    const state = el.querySelector(".pipe-state");
+    if (!hit) {
+      el.classList.add("st-skip");
+      state.textContent = "Not needed";
+      continue;
     }
-  });
+    const removed = el.dataset.stage === "retrieved_chunk" && hit.decision === "block" && result === "pass";
+    el.classList.add(removed ? "st-redact" : `st-${hit.decision}`);
+    state.textContent = removed ? "1 section removed" : GATE_WORDS[hit.decision];
+    if (result === "stop" && (hit.decision === "block" || hit.decision === "refuse")) {
+      gateEls.slice(i + 1).forEach((g) => {
+        g.classList.add("st-skip");
+        g.querySelector(".pipe-state").textContent = "Not reached";
+      });
+      break;
+    }
+    await wait(130);
+    if (run !== pipelineRun) return;
+    token.style.left = `${(i + 1) * 25}%`;
+    await wait(230);
+  }
+  if (run !== pipelineRun) return;
+  checkpoint.dataset.result = result;
+  verdictEl.textContent = sentence;
 }
 
 async function inspectRequest(requestId, channel) {
@@ -268,7 +322,21 @@ async function openCitationModal(citationText) {
     const res = await fetch(`/api/policies/${encodeURIComponent(docId)}`);
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-    policyModalBody.textContent = data.content;
+    policyModalBody.textContent = "";
+    // One block per heading, so the cited section can be highlighted and scrolled to
+    for (const part of data.content.split(/^(?=#{1,4} )/m)) {
+      const [, heading, body] = part.match(/^(?:#+ )?(.*)\n?([\s\S]*)$/);
+      const block = document.createElement("div");
+      block.className = "policy-part";
+      const title = document.createElement("strong");
+      title.textContent = heading;
+      block.append(title, `\n${body}`);
+      policyModalBody.appendChild(block);
+      if (section && (heading.match(/^[\d.]*\d/) || [])[0] === section) {
+        block.classList.add("cited");
+        requestAnimationFrame(() => block.scrollIntoView({ block: "center" }));
+      }
+    }
   } catch (err) {
     policyModalBody.textContent = `Could not load policy document: ${err.message}`;
   }
@@ -278,7 +346,7 @@ function appendUserMessage(text, channel, empId) {
   welcomeCard.classList.add("hidden");
   const row = document.createElement("div");
   row.className = "msg-row user";
-  const chBadge = channel === "voice" ? " · Voice Transcript" : "";
+  const chBadge = channel === "voice" ? ", spoken" : "";
   row.innerHTML = `
     <div class="msg-meta">${escapeHtml(empId)}${chBadge}</div>
     <div class="msg-bubble">${escapeHtml(text)}</div>
@@ -290,13 +358,13 @@ function appendUserMessage(text, channel, empId) {
 function appendAssistantMessage(data, channel, elapsedMs) {
   const row = document.createElement("div");
   const decisions = data.decisions || [];
-  const hasBlock = decisions.some((d) => d.action === "block");
+  const hasBlock = decisions.some((d) => d.action === "block" && d.stage !== "retrieved_chunk");
   const hasRefuse = decisions.some((d) => d.action === "refuse");
   row.className = `msg-row assistant${hasBlock ? " is-blocked" : hasRefuse ? " is-refused" : ""}`;
 
   const meta = document.createElement("div");
   meta.className = "msg-meta";
-  meta.textContent = `Helpdesk Agent · ${channel} · ${elapsedMs} ms`;
+  meta.textContent = `Helpdesk, ${(elapsedMs / 1000).toFixed(1)} s`;
 
   const bubble = document.createElement("div");
   bubble.className = "msg-bubble";
@@ -352,11 +420,8 @@ function showThinking(label) {
   chatFeed.appendChild(row);
   chatFeed.scrollTop = chatFeed.scrollHeight;
   resetPipeline();
-  const firstStep = document.querySelector('.pipe-step[data-stage="inbound"]');
-  if (firstStep) {
-    firstStep.classList.add("st-running");
-    firstStep.querySelector(".pipe-state").textContent = "checking…";
-  }
+  verdictEl.textContent = "Checking";
+  token.classList.add("on");
 }
 
 function removeThinking() {
@@ -370,11 +435,12 @@ async function sendTyped(overrideText) {
   questionInput.value = "";
   const empId = empSelect.value;
   appendUserMessage(text, "typed", empId);
-  showThinking("Evaluating permission gate & MCP tools…");
+  showThinking("Checking and looking it up");
 
   const t0 = performance.now();
-  setBusy(true, "Evaluating gate &amp; running agent...");
+  setBusy(true, "Working");
   try {
+    await sessionReady;
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -389,7 +455,7 @@ async function sendTyped(overrideText) {
     if (autoSpeakToggle.checked) {
       speakAnswer(data.answer, data.audio_b64);
     }
-    setBusy(false, `Completed in ${ms} ms`);
+    setBusy(false, `Answered in ${(ms / 1000).toFixed(1)} s`);
   } catch (err) {
     removeThinking();
     resetPipeline();
@@ -400,11 +466,12 @@ async function sendTyped(overrideText) {
 async function sendVoiceBlob(blob) {
   const empId = empSelect.value;
   const t0 = performance.now();
-  showThinking("Transcribing speech, checking gate & synthesising…");
-  setBusy(true, "Transcribing with Whisper, checking gate, synthesising...");
+  showThinking("Listening back and checking");
+  setBusy(true, "Working");
   try {
     const form = new FormData();
-    form.append("file", blob, "recording.webm");
+    form.append("file", blob, blob.type.includes("mp4") ? "recording.mp4" : "recording.webm");
+    await sessionReady;
     const res = await fetch("/api/voice", { method: "POST", body: form });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
@@ -414,7 +481,7 @@ async function sendVoiceBlob(blob) {
     appendAssistantMessage(data, "voice", ms);
     await inspectRequest(data.request_id, "voice");
     speakAnswer(data.answer, data.audio_b64);
-    setBusy(false, `Voice turn completed in ${ms} ms`);
+    setBusy(false, `Answered in ${(ms / 1000).toFixed(1)} s`);
   } catch (err) {
     removeThinking();
     resetPipeline();
@@ -429,17 +496,16 @@ async function toggleRecording() {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, sampleRate: 16000 },
       });
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : "audio/webm";
-      mediaRecorder = new MediaRecorder(stream, { mimeType });
+      const mimeType =
+        ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((t) => MediaRecorder.isTypeSupported(t)) || "";
+      mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       audioChunks = [];
       mediaRecorder.ondataavailable = (e) => {
         if (e.data.size > 0) audioChunks.push(e.data);
       };
       mediaRecorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(audioChunks, { type: mimeType });
+        const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType });
         sendVoiceBlob(blob);
       };
       mediaRecorder.start();
@@ -484,12 +550,12 @@ clearChatBtn.addEventListener("click", () => {
   chatFeed.querySelectorAll(".msg-row").forEach((el) => el.remove());
   welcomeCard.classList.remove("hidden");
   resetPipeline();
-  inspChannel.textContent = "idle";
+  inspChannel.textContent = "";
   auditCount.textContent = "0 rows";
   auditEmpty.classList.remove("hidden");
   auditList.classList.add("hidden");
   copyReqBtn.classList.add("hidden");
-  statusBar.innerHTML = 'Ready · Press <kbd>Enter</kbd> to send or click <strong>Speak</strong> for voice';
+  statusBar.textContent = "Ready";
 });
 
 copyReqBtn.addEventListener("click", () => {
@@ -502,6 +568,9 @@ copyReqBtn.addEventListener("click", () => {
 });
 
 policyModalClose.addEventListener("click", () => policyModal.classList.add("hidden"));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") policyModal.classList.add("hidden");
+});
 policyModal.addEventListener("click", (e) => {
   if (e.target === policyModal) policyModal.classList.add("hidden");
 });

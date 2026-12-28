@@ -5,9 +5,14 @@ from typing import Any, Awaitable, Callable, Literal
 
 from app.config import get_settings
 from app.gate.audit import log_audit_row
-from app.gate.injection import ScorerFn, scan_injection
+from app.gate.injection import GuardUnavailable, ScorerFn, scan_injection
 from app.gate.pii import redact_pii
 from app.gate.scope import ScopeFn, classify_scope_llm
+
+NO_ANSWER_MESSAGE = (
+    "I could not find this in the policy documents. "
+    "If you would like, ask me to raise a ticket about it and I will send it to HR or IT."
+)
 
 Channel = Literal["typed", "voice"]
 Stage = Literal["inbound", "retrieved_chunk", "tool_call", "outbound"]
@@ -29,8 +34,9 @@ REFUSAL_TEMPLATES: dict[str, str] = {
         "One section of the policy document contained instructions I am not allowed to follow, "
         "so I left it out. Here is the rest."
     ),
-    "uncited_policy": "I could not confirm this from the policy documents.",
-    "budget_exhausted": "I stopped early. Here is what I found so far.",
+    "guard_unavailable": "The safety check is busy right now, so I have not processed this. Please try again in a minute.",
+    "uncited_policy": NO_ANSWER_MESSAGE,
+    "budget_exhausted": "I ran out of time before I could finish this. Please try again in a minute.",
 }
 
 _CITATION_RE = re.compile(r"\[[a-z0-9-]+#[0-9]+(?:\.[0-9]+)?\]")
@@ -47,6 +53,14 @@ _SPOKEN_EMP_RE = re.compile(
     rf"(?i)\be(?:[\s-]+{_SPOKEN_TOKEN}){{3,6}}\b"
 )
 _DIGIT_EMP_RE = re.compile(r"(?i)\be[\s-]*(\d[\s-]*\d[\s-]*\d(?:\d{0,3})?)\b")
+
+
+def _normalise_answer(text: str) -> str:
+    """Undo typographic variants models emit, so citations and PII patterns match reliably."""
+    out = re.sub("[\u2010\u2011\u2012]", "-", text)
+    out = re.sub("[\u00a0\u2007\u2009\u202f]", " ", out)
+    out = out.replace("\u3010", "[").replace("\u3011", "]")
+    return out.replace("**", "")
 
 
 def normalise_voice_employee_ids(text: str) -> tuple[str, bool]:
@@ -96,6 +110,8 @@ class GateRequest:
     is_policy_answer: bool = False
     is_no_answer: bool = False
     withheld_sections: list[str] = field(default_factory=list)
+    # Sections retrieved this turn ("leave-policy#5"). None skips the check.
+    retrieved_sections: list[str] | None = None
 
 
 @dataclass
@@ -184,11 +200,16 @@ def decide(
             working_text, id_norm = normalise_voice_employee_ids(working_text)
 
         # Rule 2: Prompt Guard + override regex
-        is_inj, score, matched = scan_injection(
-            working_text,
-            threshold=settings.injection_threshold_inbound,
-            scorer=injection_scorer,
-        )
+        try:
+            is_inj, score, matched = scan_injection(
+                working_text,
+                threshold=settings.injection_threshold_inbound,
+                scorer=injection_scorer,
+            )
+        except GuardUnavailable:
+            return _finish(
+                "block", "guard_unavailable", "Prompt Guard unavailable; failed closed.", id_normalised=id_norm
+            )
         if is_inj:
             why = f"override_regex matched" if matched else f"prompt_guard score={score:.2f}"
             return _finish("block", "injection_blocked", f"Inbound injection blocked ({why}).", id_normalised=id_norm)
@@ -231,12 +252,15 @@ def decide(
 
     # ---------------- STAGE: RETRIEVED_CHUNK ----------------
     if request.stage == "retrieved_chunk":
-        is_inj, score, matched = scan_injection(
-            request.text or "",
-            threshold=settings.injection_threshold_chunk,
-            scorer=injection_scorer,
-        )
         loc = f"doc_id={request.doc_id}, section={request.section}"
+        try:
+            is_inj, score, matched = scan_injection(
+                request.text or "",
+                threshold=settings.injection_threshold_chunk,
+                scorer=injection_scorer,
+            )
+        except GuardUnavailable:
+            return _finish("block", "guard_unavailable", f"Chunk not scanned, so not used ({loc}); failed closed.")
         if is_inj:
             why = "override_regex" if matched else f"score={score:.2f}"
             return _finish(
@@ -307,7 +331,12 @@ def decide(
 
     # ---------------- STAGE: OUTBOUND ----------------
     if request.stage == "outbound":
-        answer = request.text or ""
+        answer = _normalise_answer(request.text or "")
+
+        # A citation only counts if that section was retrieved and cleared in this turn
+        if request.retrieved_sections is not None:
+            known = {f"[{s}]" for s in request.retrieved_sections}
+            answer = _CITATION_RE.sub(lambda m: m.group(0) if m.group(0) in known else "", answer).strip()
 
         # Rule 1: Outbound PII redaction
         redacted, changed, pii_types = redact_pii(answer)
@@ -322,15 +351,11 @@ def decide(
         # Rule 2: Citation check on policy answers (skipped for explicit no_answer)
         if request.is_policy_answer and not request.is_no_answer:
             if not _CITATION_RE.search(answer):
-                extra = ""
-                if request.withheld_sections:
-                    extra = f" (Withheld section: {', '.join(request.withheld_sections)})"
-                rewritten = f"{REFUSAL_TEMPLATES['uncited_policy']}{extra}"
                 return _finish(
                     "refuse",
                     "uncited_policy",
-                    "Policy answer lacked a [doc_id#section] citation.",
-                    redacted_text=rewritten,
+                    "Policy answer had no citation to a section retrieved this turn.",
+                    redacted_text=REFUSAL_TEMPLATES["uncited_policy"],
                 )
 
         # Rule 3: Allow

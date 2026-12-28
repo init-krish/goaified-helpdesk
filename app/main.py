@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.agent.graph import build_agent_graph, run_agent_turn
 from app.config import get_settings
 from app.gate.audit import fetch_audit_rows, log_audit_row
+from app.groq_pool import is_rate_limit
 from app.tools.client import get_mcp_manager
 from app.voice.stt import transcribe_audio
 from app.voice.tts import synthesize_speech
@@ -119,6 +120,24 @@ async def api_tts(payload: TTSRequest) -> dict[str, Any]:
     return {"audio_b64": audio_b64, "tts_ms": tts_ms}
 
 
+async def _run_turn(emp_id: str, question: str, channel: str) -> dict[str, Any]:
+    try:
+        return await run_agent_turn(
+            employee_id=emp_id,
+            question=question,
+            channel=channel,
+            request_id=str(uuid.uuid4()),
+            graph=app.state.agent_graph,
+        )
+    except Exception as exc:
+        if not is_rate_limit(exc):
+            raise
+        logger.warning("Turn stopped by the model provider's rate limit")
+        raise HTTPException(
+            status_code=503, detail="The language model is rate limited. Please try again in a minute."
+        ) from exc
+
+
 @app.post("/api/chat")
 async def api_chat(
     payload: ChatRequest,
@@ -126,14 +145,7 @@ async def api_chat(
 ) -> dict[str, Any]:
     # Identity comes strictly from the HMAC-signed HttpOnly session cookie, ignoring any body field
     emp_id = verify_session_cookie(helpdesk_session)
-    request_id = str(uuid.uuid4())
-    result = await run_agent_turn(
-        employee_id=emp_id,
-        question=payload.text,
-        channel="typed",
-        request_id=request_id,
-        graph=app.state.agent_graph,
-    )
+    result = await _run_turn(emp_id, payload.text, "typed")
     return {
         "request_id": result["request_id"],
         "employee_id": emp_id,
@@ -166,14 +178,7 @@ async def api_voice(
     if not transcript:
         raise HTTPException(status_code=400, detail="Could not recognise speech in audio.")
 
-    request_id = str(uuid.uuid4())
-    result = await run_agent_turn(
-        employee_id=emp_id,
-        question=transcript,
-        channel="voice",
-        request_id=request_id,
-        graph=app.state.agent_graph,
-    )
+    result = await _run_turn(emp_id, transcript, "voice")
     audio_b64, tts_ms = await asyncio.to_thread(synthesize_speech, result["answer"])
 
     return {

@@ -41,9 +41,11 @@ def get_employee_profile(employee_id: str) -> str:
         with _connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT emp_id, full_name, department, title, office, joined_on, manager_id
-                FROM employees
-                WHERE emp_id = %s
+                SELECT e.emp_id, e.full_name, e.department, e.title, e.office, e.joined_on,
+                       e.manager_id, m.full_name
+                FROM employees e
+                LEFT JOIN employees m ON m.emp_id = e.manager_id
+                WHERE e.emp_id = %s
                 """,
                 (emp_id,),
             )
@@ -64,6 +66,7 @@ def get_employee_profile(employee_id: str) -> str:
             "office": row[4],
             "joined_on": row[5].isoformat(),
             "manager_id": row[6],
+            "manager_name": row[7],
         }
     )
 
